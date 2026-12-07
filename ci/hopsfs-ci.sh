@@ -21,7 +21,8 @@
 #              conf/hopsfs-site-s3.xml: the DataNode's blocks go to MinIO,
 #              uploaded asynchronously. One standalone runs at a time; each
 #              start formats the database.
-#   stop       stops the running standalone; down still saves its log
+#   stop       stops the running standalone, if one runs; down still saves
+#              its log
 #   test [--fuse] <image> <command>
 #              runs <command> with sh in <image>, in a copy of the current
 #              directory, inside the running standalone's network namespace:
@@ -31,11 +32,17 @@
 #              uploaded asynchronously, none was uploaded synchronously
 #              instead, and none still waits for its upload after 300s
 #   down       saves the logs, then removes every container, network and file
-#              of this suffix
+#              of this suffix. That teardown runs in a session of its own and
+#              down waits for it: when Jenkins kills down, as it does to the
+#              steps of an aborted build, the teardown still completes.
 #
-# Needs on the host: Docker with compose, git, python3, a mysql client, SSH
-# access to the private hops-metadata-dal-impl-ndb-enterprise repo (an agent
-# or a key), and a Maven settings file with the HopsEE server for Nexus.
+# Commands of one suffix run one at a time, each waiting up to 600s for the
+# one before, a teardown included.
+#
+# Needs on the host: Docker with compose, git, python3, a mysql client, flock
+# and setsid (util-linux), SSH access to the private
+# hops-metadata-dal-impl-ndb-enterprise repo (an agent or a key), and a Maven
+# settings file with the HopsEE server for Nexus.
 #
 # Environment overrides:
 #   HOPSFS_CI_SUFFIX            names of everything a run creates   (default: ci_<user>)
@@ -58,6 +65,7 @@ MYSQL_PORT="${HOPSFS_CI_MYSQL_PORT:-19306}"
 WORK="${HOPSFS_CI_WORK:-${TMPDIR:-/tmp}/hopsfs-ci-$SUFFIX}"
 LOGS="${HOPSFS_CI_LOGS:-$PWD/ci-logs}"
 M2="${HOPSFS_CI_M2:-$HOME/.cache/hopsfs-ci/m2-$SUFFIX}"
+LOCK="$HOME/.cache/hopsfs-ci/$SUFFIX.lock"
 MAVEN_SETTINGS="${HOPSFS_CI_MAVEN_SETTINGS:-$HOME/.m2/settings.xml}"
 SCHEMA_REF="${HOPSFS_CI_SCHEMA_REF:-master}"
 # Pinned, so a change in rondb-docker reaches this CI only through a commit
@@ -105,6 +113,14 @@ usage() {
 die() {
   echo "$0: $*" >&2
   exit 1
+}
+
+# Held on descriptor 9 until the command exits; a child that inherits the
+# descriptor holds it until the child exits.
+take_lock() {
+  mkdir -p "$(dirname "$LOCK")"
+  exec 9>"$LOCK"
+  flock -w 600 9 || die "another run of suffix $SUFFIX still holds $LOCK after 600s"
 }
 
 pom_property() {
@@ -342,11 +358,16 @@ EOF
   echo "HopsFS standalone running in $container after ${waited}s"
 }
 
-# The container stays, stopped, so down still saves its log.
+# The container stays, stopped, so down still saves its log. A standalone that
+# already exited, during a test whose failure the caller records, leaves
+# nothing to stop, and what follows the stop must still run.
 cmd_stop() {
   local container
   container="$(running_standalone)"
-  [ -n "$container" ] || die "no running standalone for suffix $SUFFIX"
+  if [ -z "$container" ]; then
+    echo "No running standalone for suffix $SUFFIX"
+    return
+  fi
   docker stop "$container" >/dev/null
   echo "Stopped $container"
 }
@@ -408,14 +429,22 @@ cmd_check_s3() {
 # A FUSE request that the test process itself must answer can hang it in the
 # kernel, where neither SIGKILL nor docker rm frees it; aborting the mount's
 # fusectl connection does. Only the test container's own mounts are touched:
-# the other connections belong to other containers on this host.
+# the other connections belong to other containers on this host. The mounts
+# are read from every process of the container: once its first process has
+# exited, that process's mountinfo is gone, while a process stuck in a FUSE
+# request keeps the container and its mounts alive.
 abort_fuse_connections() {
   local pid
-  pid="$(docker inspect -f '{{.State.Pid}}' "$TEST_CONTAINER" 2>/dev/null)" || return 0
-  [ "$pid" -gt 0 ] || return 0
-  docker run -i --rm --privileged --pid=host alpine:3 sh -s "$pid" <<'EOF' || true
+  local pids=()
+  while read -r pid; do
+    pids+=("$pid")
+  done < <(docker top "$TEST_CONTAINER" -eo pid 2>/dev/null | awk 'NR > 1 { print $1 }')
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  docker run -i --rm --privileged --pid=host alpine:3 sh -s "${pids[@]}" <<'EOF' || true
 mountpoint -q /sys/fs/fuse/connections || mount -t fusectl fusectl /sys/fs/fuse/connections
-awk '{ for (i = 1; i <= NF; i++) if ($i == "-") { if ($(i + 1) ~ /^fuse/ && $(i + 1) != "fusectl") { split($3, dev, ":"); print dev[2] } break } }' "/proc/$1/mountinfo" |
+for pid in "$@"; do
+  awk '{ for (i = 1; i <= NF; i++) if ($i == "-") { if ($(i + 1) ~ /^fuse/ && $(i + 1) != "fusectl") { split($3, dev, ":"); print dev[2] } break } }' "/proc/$pid/mountinfo" 2>/dev/null
+done | sort -u |
   while read -r minor; do echo "aborting FUSE connection $minor"; echo 1 > "/sys/fs/fuse/connections/$minor/abort"; done
 EOF
 }
@@ -444,12 +473,26 @@ remove_all() {
   abort_fuse_connections
   for name in $(suffix_containers); do
     docker rm -f "$name" >/dev/null
+    echo "Removed $name"
   done
   for name in $(docker network ls --format '{{.Name}}' | grep "_${SUFFIX}_default\$" || true); do
     docker network rm "$name" >/dev/null
   done
   rm -rf "$WORK"
 }
+
+# Jenkins forcibly terminated an aborted build's down partway, 15s after the
+# abort, and left every container of the run up. The teardown therefore runs
+# in a session of its own, out of reach of signals to down's process group,
+# and with a process cookie other than the build's, which Jenkins kills the
+# build's processes by. It inherits down's lock and holds it until it is done.
+cmd_down() {
+  JENKINS_NODE_COOKIE=dontKillMe BUILD_ID=dontKillMe setsid -w "$0" teardown &
+  wait $!
+}
+
+# teardown, down's detached part, runs under the lock down holds.
+[ "${1:-}" = teardown ] || take_lock
 
 case "${1:-}" in
   up)
@@ -470,7 +513,8 @@ case "${1:-}" in
   stop) cmd_stop ;;
   test) shift; cmd_test "$@" ;;
   check-s3) cmd_check_s3 ;;
-  down)
+  down) cmd_down ;;
+  teardown)
     save_logs
     remove_all
     ;;
